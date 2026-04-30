@@ -1,0 +1,6 @@
+torch>=2.1
+# the rest are only needed for prepare.py / real-data training
+requests
+pyarrow
+tiktoken
+rustbpe
