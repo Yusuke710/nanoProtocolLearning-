@@ -348,6 +348,30 @@ def make_climbmix_loader(batch_size: int, seq_len: int, device: torch.device, se
         yield x, y
 
 
+def make_shakespeare_loader(batch_size: int, seq_len: int, device: torch.device, seed: int):
+    """Tiny tinyshakespeare loader: char-level (vocab=256, fits in our 8192).
+    Downloads ~1MB once to ~/.cache/nano-protocol/.  Useful when HF is
+    unreachable or you want a smoke test with real learnable signal."""
+    import urllib.request
+    cache = os.path.expanduser("~/.cache/nano-protocol")
+    os.makedirs(cache, exist_ok=True)
+    path = os.path.join(cache, "tinyshakespeare.txt")
+    if not os.path.exists(path):
+        url = "https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt"
+        urllib.request.urlretrieve(url, path)
+    with open(path, "rb") as f:
+        data = f.read()
+    tokens = torch.tensor(list(data), dtype=torch.long)  # bytes 0..255 -> token ids
+    n_train = int(0.9 * len(tokens))
+    train = tokens[:n_train]
+    g = torch.Generator().manual_seed(seed)
+    while True:
+        ix = torch.randint(0, len(train) - seq_len - 1, (batch_size,), generator=g)
+        x = torch.stack([train[i:i + seq_len] for i in ix]).to(device)
+        y = torch.stack([train[i + 1:i + seq_len + 1] for i in ix]).to(device)
+        yield x, y
+
+
 # ---------------------------------------------------------------------------
 # Pipeline forward / backward
 #
@@ -391,19 +415,26 @@ def step_tail(model: TailStage, batch_y: torch.Tensor, cfg: protocol.Cfg, rcv, c
 # Train
 # ---------------------------------------------------------------------------
 
-def lr_at(step: int) -> float:
-    if step < WARMUP_STEPS:
-        return LR * (step + 1) / WARMUP_STEPS
-    progress = (step - WARMUP_STEPS) / max(1, TOTAL_STEPS - WARMUP_STEPS)
+def lr_at(step: int, warmup: int, total: int) -> float:
+    if step < warmup:
+        return LR * (step + 1) / warmup
+    progress = (step - warmup) / max(1, total - warmup)
     return LR * 0.5 * (1.0 + math.cos(math.pi * progress))
 
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--data", choices=["climbmix", "shakespeare", "smoke"], default="climbmix",
+                        help="climbmix=real (needs prepare.py), shakespeare=tiny char-level (auto-downloads), smoke=random tokens.")
     parser.add_argument("--smoke", action="store_true",
-                        help="Use random tokens; skip real-data loader. Lets you test the protocol without running prepare.py.")
-    parser.add_argument("--steps", type=int, default=None, help="Override TOTAL_STEPS (handy for smoke tests).")
+                        help="Alias for --data smoke.")
+    parser.add_argument("--steps", type=int, default=None, help="Override TOTAL_STEPS.")
+    parser.add_argument("--batch-size", type=int, default=None, help="Override BATCH_SIZE.")
+    parser.add_argument("--seq-len", type=int, default=None, help="Override SEQ_LEN.")
+    parser.add_argument("--warmup", type=int, default=None, help="Override WARMUP_STEPS.")
     args = parser.parse_args()
+    if args.smoke:
+        args.data = "smoke"
 
     assert sum(LAYERS_PER_STAGE) == N_LAYERS, "LAYERS_PER_STAGE must sum to N_LAYERS"
     cfg = protocol.init(num_stages=len(LAYERS_PER_STAGE))
@@ -416,14 +447,20 @@ def main():
     rcv = build_rcv(HIDDEN_DIM, COMPRESSION_RATE, cfg.device)
     comp_dim = HIDDEN_DIM // COMPRESSION_RATE if rcv is not None else HIDDEN_DIM
 
+    batch_size = args.batch_size if args.batch_size is not None else BATCH_SIZE
+    seq_len = args.seq_len if args.seq_len is not None else SEQ_LEN
+    warmup_steps = args.warmup if args.warmup is not None else WARMUP_STEPS
+
     optimizer = torch.optim.AdamW(model.parameters(), lr=LR, betas=BETAS, weight_decay=WEIGHT_DECAY)
     psgd = PowerSGD(model.parameters(), POWERSGD_RANK, cfg.dp_group, cfg.device) if cfg.replicas > 1 else None
 
     # All ranks share the same data seed so head's input and tail's targets line up.
-    if args.smoke:
-        loader = make_random_loader(BATCH_SIZE, SEQ_LEN, cfg.device, seed=0)
+    if args.data == "smoke":
+        loader = make_random_loader(batch_size, seq_len, cfg.device, seed=0)
+    elif args.data == "shakespeare":
+        loader = make_shakespeare_loader(batch_size, seq_len, cfg.device, seed=0)
     else:
-        loader = make_climbmix_loader(BATCH_SIZE, SEQ_LEN, cfg.device, seed=0)
+        loader = make_climbmix_loader(batch_size, seq_len, cfg.device, seed=0)
 
     total_steps = args.steps if args.steps is not None else TOTAL_STEPS
     n_params = sum(p.numel() for p in model.parameters())
@@ -436,16 +473,17 @@ def main():
     t0 = time.time()
     for step in range(total_steps):
         x, y = next(loader)
+        cur_lr = lr_at(step, warmup_steps, total_steps)
         for g in optimizer.param_groups:
-            g["lr"] = lr_at(step)
+            g["lr"] = cur_lr
 
         loss = None
         if cfg.is_head:
             step_head(model, x, cfg, rcv)
         elif cfg.is_tail:
-            loss = step_tail(model, y, cfg, rcv, comp_dim, BATCH_SIZE, SEQ_LEN, torch.float32)
+            loss = step_tail(model, y, cfg, rcv, comp_dim, batch_size, seq_len, torch.float32)
         else:
-            step_body(model, cfg, rcv, comp_dim, BATCH_SIZE, SEQ_LEN, torch.float32)
+            step_body(model, cfg, rcv, comp_dim, batch_size, seq_len, torch.float32)
 
         if psgd is not None:
             psgd.step()
@@ -455,7 +493,7 @@ def main():
 
         if cfg.is_tail and (step % LOG_EVERY == 0 or step == total_steps - 1):
             dt = time.time() - t0
-            print(f"step {step:5d} | loss {loss.item():.4f} | lr {lr_at(step):.2e} | {dt:.1f}s")
+            print(f"step {step:5d} | loss {loss.item():.4f} | lr {cur_lr:.2e} | {dt:.1f}s", flush=True)
 
     protocol.shutdown()
 
